@@ -425,8 +425,8 @@ client = DatalatheClient(
 
 When the engine sheds load it returns HTTP 429 with a `Retry-After` header,
 having done no work on the request, so the client transparently retries 429
-responses for every method (up to 3 attempts by default, honoring
-`Retry-After`). Network errors are never retried.
+responses for every method (up to 3 retries after the initial attempt by
+default, honoring `Retry-After`). Network errors are never retried.
 
 The client retries an HTTP 503 the same way, under the same budget, only when
 the response has a `Retry-After` header that is a whole number of seconds no
