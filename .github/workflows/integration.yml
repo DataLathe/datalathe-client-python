@@ -31,12 +31,12 @@ jobs:
       - name: Install dagger
         uses: dagger/dagger-for-github@v8.4.1
         with:
-          version: "1.0.0-beta.15"
+          version: "1.0.0-beta.32"
 
       - name: Run integration check
         env:
           DAGGER_CLOUD_ENGINE: "1"
           DAGGER_CLOUD_TOKEN: ${{ secrets.DAGGER_CLOUD_TOKEN }}
           CROSS_REPO_TOKEN: ${{ secrets.CROSS_REPO_TOKEN }}
-          BACKEND_MODULE: github.com/DataLathe/datalathe-backend/dagger@a22556e2442151ba136fa5a3543bbb607f52314d
+          BACKEND_MODULE: github.com/DataLathe/datalathe-backend/dagger@9da7fce433c87ae335be06328d5e3a15242904c6
         run: .github/scripts/dagger-retry.sh -m "$BACKEND_MODULE" call integration-python --python-client=.
