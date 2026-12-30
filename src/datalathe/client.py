@@ -1,6 +1,10 @@
 from __future__ import annotations
 
+import copy
 import json
+import logging
+import re
+import threading
 import time
 from dataclasses import dataclass
 from typing import Any
@@ -8,6 +12,7 @@ from urllib.parse import quote, urlencode
 
 import requests
 from requests.adapters import HTTPAdapter
+from urllib3.exceptions import MaxRetryError, ResponseError
 from urllib3.util.retry import Retry
 
 from datalathe.commands.command import DatalatheCommand
@@ -73,7 +78,7 @@ from datalathe.types import (
     ConnectionInfo,
     ConnectionResponse,
     DatabaseTable,
-    DuckDBDatabase,
+    DatabaseInfo,
     IngestJob,
     LicenseStatus,
     Partition,
@@ -94,6 +99,93 @@ class GenerateReportResult:
     timing: ReportTiming | None
 
 
+IDLE_CONNECTION_KEEP_ALIVE_SECONDS = 30.0
+"""How long a pooled connection may sit idle before it is discarded.
+
+A load balancer or reverse proxy in front of the engine closes idle
+connections on its own schedule and does not tell the client. A pooled
+connection that outlives the proxy's idle timeout is dead while still looking
+reusable, so the next request written to it stalls until the read timeout
+expires. urllib3 pools connections with no expiry of its own, so without this
+bound a connection is reused no matter how long it has been sitting. Thirty
+seconds is below every proxy default we have seen; AWS load balancers ship
+with sixty.
+"""
+
+
+class _IdleExpiringHTTPAdapter(HTTPAdapter):
+    """An adapter that drops pooled connections after an idle period."""
+
+    def __init__(self, *args, max_idle_seconds: float = IDLE_CONNECTION_KEEP_ALIVE_SECONDS, **kwargs):
+        self._max_idle_seconds = max_idle_seconds
+        self._idle_lock = threading.Lock()
+        self._last_used = time.monotonic()
+        super().__init__(*args, **kwargs)
+
+    def send(self, request, **kwargs):
+        with self._idle_lock:
+            if time.monotonic() - self._last_used > self._max_idle_seconds:
+                self.poolmanager.clear()
+        try:
+            return super().send(request, **kwargs)
+        finally:
+            with self._idle_lock:
+                self._last_used = time.monotonic()
+
+
+RETRYABLE_503_MAX_RETRY_AFTER_SECONDS = 30
+"""The longest ``Retry-After`` wait for which a 503 response is retried.
+
+The engine answers 503 with a ``Retry-After`` header when it rejects a request
+before doing any work. A short wait means a replacement engine is about to
+take over, so a retry is likely to succeed. A longer wait, or a 503 with no
+usable ``Retry-After``, goes back to the caller at once.
+"""
+
+_RETRY_AFTER_SECONDS_PATTERN = re.compile(r"\s*([0-9]+)\s*")
+
+
+def _is_retryable_503(response) -> bool:
+    value = response.headers.get("Retry-After")
+    if value is None:
+        return False
+    match = _RETRY_AFTER_SECONDS_PATTERN.fullmatch(value)
+    return match is not None and int(match.group(1)) <= RETRYABLE_503_MAX_RETRY_AFTER_SECONDS
+
+
+class _RejectedRequestRetry(Retry):
+    """Retries 429 responses, and 503 responses that ask for a short wait."""
+
+    def is_retry(self, method, status_code, has_retry_after=False):
+        return super().is_retry(method, status_code, has_retry_after) or (
+            status_code == 503 and has_retry_after
+        )
+
+    def increment(self, method=None, url=None, response=None, error=None, _pool=None, _stacktrace=None):
+        if (
+            error is None
+            and response is not None
+            and response.status == 503
+            and not _is_retryable_503(response)
+        ):
+            reason = ResponseError(ResponseError.SPECIFIC_ERROR.format(status_code=503))
+            raise MaxRetryError(_pool, url, reason)
+        return super().increment(
+            method=method,
+            url=url,
+            response=response,
+            error=error,
+            _pool=_pool,
+            _stacktrace=_stacktrace,
+        )
+
+
+logger = logging.getLogger(__name__)
+
+CORRELATION_ID_HEADER = "X-Correlation-ID"
+_CORRELATION_ID_PATTERN = re.compile(r"[A-Za-z0-9._:-]{1,128}")
+
+
 class DatalatheClient:
     def __init__(
         self,
@@ -103,13 +195,28 @@ class DatalatheClient:
         retry_on_429: bool = True,
         max_retries: int = 3,
     ):
+        """Creates a client for the engine at ``base_url``.
+
+        Args:
+            base_url: Root URL of the engine.
+            headers: Headers sent with every request.
+            timeout: Per-request timeout in seconds.
+            retry_on_429: If ``True`` (the default), retry a 429 response, and
+                a 503 response whose ``Retry-After`` header is a whole number
+                of seconds no greater than 30. ``False`` disables both.
+            max_retries: Retry budget for one request, shared by 429 and 503
+                responses. ``0`` disables both.
+        """
         self._base_url = base_url.rstrip("/")
         self._headers = headers or {}
         self._timeout = timeout
         self._session = requests.Session()
         self._session.headers.update(self._headers)
+        # Per-copy headers (see with_correlation_id); never put on the shared session.
+        self._extra_headers: dict[str, str] = {}
+        retry = None
         if retry_on_429:
-            retry = Retry(
+            retry = _RejectedRequestRetry(
                 total=None,
                 connect=0,
                 read=0,
@@ -124,9 +231,12 @@ class DatalatheClient:
                 backoff_jitter=0.25,
                 raise_on_status=False,
             )
-            adapter = HTTPAdapter(max_retries=retry)
-            self._session.mount("http://", adapter)
-            self._session.mount("https://", adapter)
+        adapter = _IdleExpiringHTTPAdapter(
+            max_idle_seconds=IDLE_CONNECTION_KEEP_ALIVE_SECONDS,
+            **({"max_retries": retry} if retry is not None else {}),
+        )
+        self._session.mount("http://", adapter)
+        self._session.mount("https://", adapter)
 
     # --- Chip creation ---
 
@@ -260,6 +370,29 @@ class DatalatheClient:
         data = self._post("/lathe/stage/data", body)
         return _from_dict(IngestJob, data)
 
+    def with_correlation_id(self, correlation_id: str | None) -> DatalatheClient:
+        """Return a client that sends ``X-Correlation-ID`` on every request.
+
+        The engine tags its logs, ingest jobs and chips with the ID. The copy
+        shares this client's session and connection pool, so create one per
+        request. ``None``, blank or invalid IDs (not matching
+        ``[A-Za-z0-9._:-]{1,128}``) return this client unchanged; invalid ones
+        log a warning. Never raises.
+        """
+        if correlation_id is not None and not isinstance(correlation_id, str):
+            correlation_id = str(correlation_id)  # e.g. uuid.UUID
+        if not correlation_id or not correlation_id.strip():
+            return self
+        if not _CORRELATION_ID_PATTERN.fullmatch(correlation_id):
+            logger.warning(
+                "Ignoring correlation ID that does not match [A-Za-z0-9._:-]{1,128}; "
+                "the engine will generate one"
+            )
+            return self
+        scoped = copy.copy(self)
+        scoped._extra_headers = {**self._extra_headers, CORRELATION_ID_HEADER: correlation_id}
+        return scoped
+
     def get_ingest_job(self, job_id: str) -> IngestJob:
         data = self._get(f"/lathe/jobs/{quote(job_id, safe='')}")
         return _from_dict(IngestJob, data)
@@ -366,7 +499,7 @@ class DatalatheClient:
         resp = self._session.post(
             url,
             json=body,
-            headers={"Content-Type": "application/json"},
+            headers={**self._extra_headers, "Content-Type": "application/json"},
             timeout=self._timeout,
             stream=True,
         )
@@ -378,9 +511,10 @@ class DatalatheClient:
         """Runs a single read-only SQL statement against the chips' raw
         catalogs (engine 1.11+). Unlike report queries there is no view layer:
         the statement sees every table inside the attached chips via
-        ``s_<sub_chip_id>.main.<table>``, including staging leftovers. Results
-        are truncated at the engine's max_result_rows cap (``truncated``
-        flag)."""
+        ``<sub_chip_id>.main.<table>`` (hyphens become underscores; an id
+        that doesn't start with a letter gets an ``s_`` prefix), including
+        staging leftovers. Results are truncated at the engine's
+        max_result_rows cap (``truncated`` flag)."""
         data = self._post(
             "/lathe/chips/query",
             {"chip_ids": chip_ids, "query": query},
@@ -389,9 +523,9 @@ class DatalatheClient:
 
     # --- Database inspection ---
 
-    def get_databases(self) -> list[DuckDBDatabase]:
+    def get_databases(self) -> list[DatabaseInfo]:
         data = self._get("/lathe/stage/databases")
-        return [_from_dict(DuckDBDatabase, d) for d in data]
+        return [_from_dict(DatabaseInfo, d) for d in data]
 
     def get_database_schema(self, database_name: str) -> list[DatabaseTable]:
         data = self._get(f"/lathe/stage/schema/{quote(database_name, safe='')}")
@@ -657,7 +791,7 @@ class DatalatheClient:
         resp = self._session.post(
             url,
             json=command.request,
-            headers={"Content-Type": "application/json"},
+            headers={**self._extra_headers, "Content-Type": "application/json"},
             timeout=self._timeout,
         )
         if not resp.ok:
@@ -708,7 +842,7 @@ class DatalatheClient:
 
     def _get(self, path: str) -> Any:
         url = self._base_url + path
-        resp = self._session.get(url, timeout=self._timeout)
+        resp = self._session.get(url, headers=self._extra_headers, timeout=self._timeout)
         if not resp.ok:
             _raise_for_failure("GET", path, resp)
         return _parse_json("GET", path, resp)
@@ -718,7 +852,7 @@ class DatalatheClient:
         resp = self._session.post(
             url,
             json=body,
-            headers={"Content-Type": "application/json"},
+            headers={**self._extra_headers, "Content-Type": "application/json"},
             timeout=self._timeout,
         )
         if not resp.ok:
@@ -727,7 +861,7 @@ class DatalatheClient:
 
     def _delete(self, path: str) -> None:
         url = self._base_url + path
-        resp = self._session.delete(url, timeout=self._timeout)
+        resp = self._session.delete(url, headers=self._extra_headers, timeout=self._timeout)
         if not resp.ok:
             _raise_for_failure("DELETE", path, resp)
 
@@ -736,7 +870,7 @@ class DatalatheClient:
         resp = self._session.put(
             url,
             json=body,
-            headers={"Content-Type": "application/json"},
+            headers={**self._extra_headers, "Content-Type": "application/json"},
             timeout=self._timeout,
         )
         if not resp.ok:

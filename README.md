@@ -181,7 +181,8 @@ call `close()` to release the connection; it is idempotent.
 `query_chips` runs a single read-only SQL statement against the chips' raw
 catalogs (engine 1.11+). Unlike report queries there is no view layer: the
 statement sees every table inside the attached chips via
-`s_<sub_chip_id>.main.<table>`, including staging leftovers. Results are
+`<sub_chip_id>.main.<table>` (hyphens become underscores; an id that doesn't
+start with a letter gets an `s_` prefix), including staging leftovers. Results are
 truncated at the engine's `max_result_rows` cap (`truncated` flag).
 
 ```python
@@ -400,6 +401,18 @@ Optional parameters include `tenant_id` (scope the agent to a tenant's data),
 `model`, `conversation_history`, and `agent_options` (an `AgentOptions` with
 budget caps such as `max_iterations` and `max_tool_calls`).
 
+## Correlation IDs
+
+```python
+scoped = client.with_correlation_id(request_id)
+scoped.create_chip_async(...)
+```
+
+The copy shares the client's session, so create one per request. Valid IDs
+match `[A-Za-z0-9._:-]{1,128}`; `None`, blank or invalid IDs leave requests
+untagged and never raise. `IngestJob.correlation_id` and chip metadata return
+the stored ID.
+
 ## Client Configuration
 
 ```python
@@ -412,18 +425,29 @@ client = DatalatheClient(
 
 When the engine sheds load it returns HTTP 429 with a `Retry-After` header,
 having done no work on the request, so the client transparently retries 429
-responses for every method (up to 3 attempts by default, honoring
-`Retry-After`). Network errors are never retried. Tune or disable with:
+responses for every method (up to 3 retries after the initial attempt by
+default, honoring `Retry-After`). Network errors are never retried.
+
+The client retries an HTTP 503 the same way, under the same budget, only when
+the response has a `Retry-After` header that is a whole number of seconds no
+greater than 30. An engine that is shutting down during a deploy answers new
+ingest requests with such a 503 (`SHUTTING_DOWN`, `Retry-After: 5`) before
+doing any work, and the retry reaches its replacement. A 503 with no
+`Retry-After` header, a value that isn't a whole number of seconds, or a wait
+longer than 30 seconds (for example `LICENSE_UNAVAILABLE`, `Retry-After: 60`)
+surfaces at once as a `DatalatheApiError`.
+
+Tune or disable both with:
 
 ```python
 client = DatalatheClient(
     base_url="http://localhost:3000",
-    retry_on_429=False,  # default: True
-    max_retries=5,       # 429 retry budget (default: 3)
+    retry_on_429=False,  # default: True; False also disables 503 retries
+    max_retries=5,       # shared 429 and 503 retry budget (default: 3)
 )
 ```
 
-If retries are exhausted, the final 429 surfaces as a normal
+If retries are exhausted, the final 429 or 503 surfaces as a normal
 `DatalatheApiError`.
 
 ## Error Handling
@@ -489,3 +513,20 @@ except DatalatheIngestTimeoutError as e:
 ## License
 
 MIT
+
+## Connections and proxies
+
+The client pools HTTP connections and discards one that has been idle for more
+than 30 seconds.
+
+That bound is deliberately below the idle timeout of anything likely to sit
+between you and the engine. A load balancer closes an idle connection on its own
+schedule without telling the client, so a pooled connection that outlives the
+proxy's idle timeout is dead while still looking reusable. The next request
+written to it stalls until the read timeout expires. urllib3 pools connections
+with no expiry of its own, so without this bound a connection is reused no matter
+how long it has been sitting.
+
+If you run the engine behind a proxy whose idle timeout is under 30 seconds,
+raise the proxy rather than the client.
+
